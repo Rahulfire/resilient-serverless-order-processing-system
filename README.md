@@ -3,7 +3,7 @@
 > A hackathon project demonstrating how the **AWS Agent Toolkit
 > Well-Architected Review skill** (run inside Kiro) surfaced real
 > reliability, security, and observability gaps in a serverless
-> e-commerce application — and how we fixed every one of them.
+> e-commerce application — and how I fixed every one of them.
 
 ---
 
