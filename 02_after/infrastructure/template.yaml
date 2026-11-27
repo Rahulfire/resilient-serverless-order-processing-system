@@ -1,0 +1,399 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  AFTER — Resilient Serverless Order Processing System.
+  Fixes applied from Well-Architected Review:
+    F01 (REL04-BP04) Idempotency table + conditional write
+    F02 (REL04-BP02) SQS main queue + async worker Lambda
+    F03 (OPS01-BP01) CloudWatch custom metrics namespace
+    F04 (OPS06-BP01/SEC04-BP02) CloudWatch alarms + SNS topic
+    F05              SQS Dead Letter Queue + DLQ alarm
+    F06 (SEC03-BP01) Least-privilege IAM (PutItem+GetItem+UpdateItem only)
+    F07 (OPS01-BP03) DynamoDB dependency alarms
+    F08 (SEC04-BP01) CloudWatch Log Groups with 90-day retention
+    F09 (OPS01-BP04) X-Ray active tracing on both Lambdas
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+  AlertEmail:
+    Type: String
+    Default: "ops-team@example.com"
+    Description: Email address for CloudWatch alarm notifications.
+  MetricsNamespace:
+    Type: String
+    Default: OrderProcessing
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Tracing: Active                          # F09 — X-Ray tracing
+    Environment:
+      Variables:
+        ORDERS_TABLE:        !Ref OrdersTable
+        IDEMPOTENCY_TABLE:   !Ref IdempotencyTable
+        ORDER_QUEUE_URL:     !Ref OrderQueue
+        METRICS_NAMESPACE:   !Ref MetricsNamespace
+        ENVIRONMENT:         !Ref Environment
+
+Resources:
+
+  # -------------------------------------------------------------------------
+  # DynamoDB — Orders table
+  # -------------------------------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "orders-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+      Tags:
+        - Key: Version
+          Value: after
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------------------------------
+  # DynamoDB — Idempotency table  (F01)
+  # -------------------------------------------------------------------------
+  IdempotencyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "idempotency-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: idempotency_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idempotency_key
+          KeyType: HASH
+      TimeToLiveSpecification:         # Auto-expire keys after 24 h
+        AttributeName: expires_at
+        Enabled: true
+      Tags:
+        - Key: Version
+          Value: after
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------------------------------
+  # SQS — Main queue + Dead Letter Queue  (F02, F05)
+  # -------------------------------------------------------------------------
+  OrderDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "order-processing-dlq-${Environment}"
+      MessageRetentionPeriod: 1209600   # 14 days
+      Tags:
+        - Key: Version
+          Value: after
+
+  OrderQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "order-processing-queue-${Environment}"
+      VisibilityTimeout: 180            # 6× Lambda timeout
+      MessageRetentionPeriod: 86400     # 1 day
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderDLQ.Arn
+        maxReceiveCount: 3              # 3 attempts before DLQ
+      Tags:
+        - Key: Version
+          Value: after
+
+  # -------------------------------------------------------------------------
+  # SNS — Alarm notifications  (F04)
+  # -------------------------------------------------------------------------
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "order-alarms-${Environment}"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # -------------------------------------------------------------------------
+  # Lambda — CreateOrder API handler
+  # -------------------------------------------------------------------------
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "create-order-after-${Environment}"
+      CodeUri: ../src/
+      Handler: handlers/create_order.handler
+      Description: >
+        AFTER — Accepts orders, enforces idempotency, enqueues to SQS.
+        Returns HTTP 202 Accepted.
+      Policies:
+        # F06 — least-privilege: only the actions this function actually needs
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+              Resource: !GetAtt IdempotencyTable.Arn
+            - Effect: Allow
+              Action:
+                - sqs:SendMessage
+              Resource: !GetAtt OrderQueue.Arn
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - xray:PutTraceSegments
+                - xray:PutTelemetryRecords
+              Resource: "*"
+      Events:
+        CreateOrderApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrderApi
+            Path: /orders
+            Method: POST
+
+  # -------------------------------------------------------------------------
+  # Lambda — ProcessOrder SQS worker
+  # -------------------------------------------------------------------------
+  ProcessOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "process-order-after-${Environment}"
+      CodeUri: ../src/
+      Handler: handlers/process_order.handler
+      Description: >
+        AFTER — Consumes SQS messages, marks orders PROCESSED.
+        Worker-side idempotency via conditional DynamoDB update.
+      Policies:
+        # F06 — least-privilege for worker
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:UpdateItem
+                - dynamodb:GetItem
+              Resource: !GetAtt OrdersTable.Arn
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt OrderQueue.Arn
+            - Effect: Allow
+              Action:
+                - cloudwatch:PutMetricData
+              Resource: "*"
+            - Effect: Allow
+              Action:
+                - xray:PutTraceSegments
+                - xray:PutTelemetryRecords
+              Resource: "*"
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes:
+              - ReportBatchItemFailures   # Partial batch failure support
+
+  # -------------------------------------------------------------------------
+  # API Gateway
+  # -------------------------------------------------------------------------
+  OrderApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "order-api-after-${Environment}"
+      StageName: !Ref Environment
+      Cors:
+        AllowMethods: "'POST,GET,OPTIONS'"
+        AllowHeaders: "'Content-Type,Idempotency-Key'"
+        AllowOrigin: "'*'"
+
+  # -------------------------------------------------------------------------
+  # CloudWatch Log Groups with retention  (F08)
+  # -------------------------------------------------------------------------
+  CreateOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/create-order-after-${Environment}"
+      RetentionInDays: 90
+
+  ProcessOrderLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/process-order-after-${Environment}"
+      RetentionInDays: 90
+
+  # -------------------------------------------------------------------------
+  # CloudWatch Alarms  (F04, F07)
+  # -------------------------------------------------------------------------
+
+  # Lambda Errors — CreateOrder
+  CreateOrderErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "create-order-errors-${Environment}"
+      AlarmDescription: "CreateOrder Lambda error rate > 0"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref CreateOrderFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # Lambda Errors — ProcessOrder
+  ProcessOrderErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "process-order-errors-${Environment}"
+      AlarmDescription: "ProcessOrder Lambda error rate > 0"
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ProcessOrderFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # API Gateway 5XX errors
+  ApiGateway5XXAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "api-gateway-5xx-${Environment}"
+      AlarmDescription: "API Gateway 5XX error rate > 0"
+      Namespace: AWS/ApiGateway
+      MetricName: 5XXError
+      Dimensions:
+        - Name: ApiName
+          Value: !Sub "order-api-after-${Environment}"
+        - Name: Stage
+          Value: !Ref Environment
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # DLQ messages visible  (F05)
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "order-dlq-messages-${Environment}"
+      AlarmDescription: "Messages in DLQ — orders permanently failed"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrderDLQ.QueueName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # DynamoDB SystemErrors  (F07)
+  DynamoDBErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "dynamodb-system-errors-${Environment}"
+      AlarmDescription: "DynamoDB SystemErrors > 0"
+      Namespace: AWS/DynamoDB
+      MetricName: SystemErrors
+      Dimensions:
+        - Name: TableName
+          Value: !Ref OrdersTable
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+  # SQS queue depth — worker falling behind
+  QueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "order-queue-depth-${Environment}"
+      AlarmDescription: "Order queue depth > 100 — worker may be falling behind"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt OrderQueue.QueueName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 100
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlarmTopic
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiEndpoint:
+    Description: "API Gateway endpoint URL"
+    Value: !Sub "https://${OrderApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/orders"
+
+  CreateOrderFunctionArn:
+    Value: !GetAtt CreateOrderFunction.Arn
+
+  ProcessOrderFunctionArn:
+    Value: !GetAtt ProcessOrderFunction.Arn
+
+  OrdersTableName:
+    Value: !Ref OrdersTable
+
+  IdempotencyTableName:
+    Value: !Ref IdempotencyTable
+
+  OrderQueueUrl:
+    Value: !Ref OrderQueue
+
+  OrderDLQUrl:
+    Value: !Ref OrderDLQ
+
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic

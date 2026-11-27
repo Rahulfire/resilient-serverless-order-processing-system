@@ -1,0 +1,23 @@
+# AWS SAM CLI deploy configuration
+# Generated for the BEFORE version.
+# Run `sam deploy --guided` once to populate account-specific values,
+# then commit this file.
+
+version = 0.1
+
+[default]
+[default.global.parameters]
+stack_name = "order-processing-before-dev"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.deploy.parameters]
+capabilities       = "CAPABILITY_IAM"
+confirm_changeset  = true
+fail_on_empty_changeset = false
+region             = "us-east-1"
+# resolve_s3 = true          # uncomment to let SAM manage the S3 bucket
+# s3_bucket = "your-sam-bucket"
+parameter_overrides = "Environment=dev"

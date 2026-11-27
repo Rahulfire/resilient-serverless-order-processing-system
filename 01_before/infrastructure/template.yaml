@@ -1,0 +1,114 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  BEFORE — Basic Serverless Order Processing System.
+  Deliberate weaknesses: no idempotency, synchronous processing,
+  no SQS queue, no DLQ, no custom CloudWatch metrics or alarms.
+
+# ---------------------------------------------------------------------------
+# Parameters
+# ---------------------------------------------------------------------------
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment name.
+
+# ---------------------------------------------------------------------------
+# Globals
+# ---------------------------------------------------------------------------
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    Environment:
+      Variables:
+        ORDERS_TABLE: !Ref OrdersTable
+        ENVIRONMENT: !Ref Environment
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+Resources:
+
+  # -------------------------------------------------------------------------
+  # DynamoDB — Orders table
+  # NOTE: No idempotency table exists in the BEFORE version.
+  # -------------------------------------------------------------------------
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "orders-${Environment}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: order_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: order_id
+          KeyType: HASH
+      Tags:
+        - Key: Version
+          Value: before
+        - Key: Environment
+          Value: !Ref Environment
+
+  # -------------------------------------------------------------------------
+  # Lambda — CreateOrder
+  # -------------------------------------------------------------------------
+  CreateOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "create-order-before-${Environment}"
+      CodeUri: ../src/
+      Handler: handlers/create_order.handler
+      Description: >
+        Accepts an order request and writes it synchronously to DynamoDB.
+        BEFORE version — no idempotency, no queue, no DLQ.
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref OrdersTable
+      Events:
+        CreateOrderApi:
+          Type: Api
+          Properties:
+            RestApiId: !Ref OrderApi
+            Path: /orders
+            Method: POST
+
+  # -------------------------------------------------------------------------
+  # API Gateway
+  # -------------------------------------------------------------------------
+  OrderApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "order-api-before-${Environment}"
+      StageName: !Ref Environment
+      Description: >
+        REST API for the BEFORE order processing system.
+      Cors:
+        AllowMethods: "'POST,GET,OPTIONS'"
+        AllowHeaders: "'Content-Type'"
+        AllowOrigin: "'*'"
+
+# ---------------------------------------------------------------------------
+# Outputs
+# ---------------------------------------------------------------------------
+Outputs:
+  ApiEndpoint:
+    Description: "API Gateway endpoint URL"
+    Value: !Sub "https://${OrderApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/orders"
+
+  CreateOrderFunctionArn:
+    Description: "CreateOrder Lambda function ARN"
+    Value: !GetAtt CreateOrderFunction.Arn
+
+  OrdersTableName:
+    Description: "DynamoDB Orders table name"
+    Value: !Ref OrdersTable
+
+  OrdersTableArn:
+    Description: "DynamoDB Orders table ARN"
+    Value: !GetAtt OrdersTable.Arn

@@ -1,0 +1,17 @@
+{
+  "httpMethod": "POST",
+  "path": "/orders",
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "queryStringParameters": null,
+  "pathParameters": null,
+  "body": "{\"customer_id\": \"CUST101\", \"product_id\": \"PROD501\", \"quantity\": 2, \"amount\": 1500}",
+  "isBase64Encoded": false,
+  "requestContext": {
+    "requestId": "local-test-request-001",
+    "stage": "dev",
+    "httpMethod": "POST",
+    "path": "/orders"
+  }
+}
