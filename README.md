@@ -9,6 +9,11 @@
 
 ## Project overview
 
+
+
+
+![alt text](before-after.png)
+
 A customer places an order in an e-commerce application. The system
 must accept the order, store it, process it reliably, prevent accidental
 duplicates, recover from temporary failures, isolate permanently failed
