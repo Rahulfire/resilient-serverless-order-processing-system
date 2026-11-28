@@ -9,8 +9,7 @@
 
 ## Project overview
 
-Article for, Let the Agent Review you:
-
+Article for, Let the Agent Review you:https://builder.aws.com/project/3Mj5LWAXjL70mWWnAV2FPnR6iOS/from-basic-to-production-ready-improving-a-serverless-order-processing-system-with-aws-well-architected-review
 
 
 Demo Video: https://www.youtube.com/watch?v=XZBOnyHFHZM
